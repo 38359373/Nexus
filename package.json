@@ -1,6 +1,6 @@
 {
   "name": "localbridge-monorepo",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "description": "Secure Model Context Protocol (MCP) Bridge for Local Development",

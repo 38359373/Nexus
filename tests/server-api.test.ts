@@ -62,7 +62,7 @@ describe("Server REST API", () => {
     const json = JSON.parse(response.body);
     expect(json).toEqual({
       server: "LocalBridge Server",
-      version: "1.5.2",
+      version: "1.6.0",
       runners_connected: 0,
       mcp_active: true,
     });

@@ -22,6 +22,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub mod tunnel;
 pub mod shutdown;
 pub mod bridge;
+pub mod desktop_prefs;
+pub mod port_diag;
 
 #[cfg(target_os = "windows")]
 pub mod job_object {
@@ -210,6 +212,7 @@ struct SupervisorState {
     resource_diagnostics: Option<ResourceDiagnostics>,
     server_exit_code: Option<i32>,
     last_stderr_lines: Vec<String>,
+    restarting_services: bool,
 }
 
 impl SupervisorState {
@@ -2825,6 +2828,215 @@ fn desktop_mcp_bridge_check_dns_os(domain: String) -> bridge::PublicDnsResult {
     bridge::check_public_dns_os(&domain)
 }
 
+
+type SharedPrefs = Arc<Mutex<desktop_prefs::PrefsStore>>;
+
+fn owned_service_pids(state: &SupervisorState) -> Vec<u32> {
+    let mut pids = Vec::new();
+    if let Some(child) = &state.server_process {
+        pids.push(child.id());
+    }
+    if let Some(child) = &state.runner_process {
+        pids.push(child.id());
+    }
+    if let Some(child) = &state.bridge_supervisor.process {
+        pids.push(child.id());
+    }
+    pids
+}
+
+/// Port diagnostics for the two fixed supervisor ports. The desktop
+/// supervisor hardcodes 18080 (core) and 8787 (bridge) today, so there is
+/// no supported change-port setting to expose yet.
+fn collect_port_diagnostics(supervisor: &Arc<Mutex<SupervisorState>>) -> Vec<port_diag::PortStatus> {
+    let owned = supervisor
+        .lock()
+        .map(|s| owned_service_pids(&s))
+        .unwrap_or_default();
+    vec![
+        port_diag::check_port(8787, "MCP Bridge", &owned),
+        port_diag::check_port(18080, "Core Server", &owned),
+    ]
+}
+
+#[tauri::command]
+fn desktop_get_prefs(prefs: tauri::State<'_, SharedPrefs>) -> Result<desktop_prefs::DesktopPrefs, String> {
+    let store = prefs.lock().map_err(|e| e.to_string())?;
+    Ok(store.prefs.clone())
+}
+
+#[tauri::command]
+fn desktop_set_prefs(
+    prefs: tauri::State<'_, SharedPrefs>,
+    close_to_tray: bool,
+    minimize_to_tray: bool,
+) -> Result<desktop_prefs::DesktopPrefs, String> {
+    let mut store = prefs.lock().map_err(|e| e.to_string())?;
+    store.prefs.close_to_tray = close_to_tray;
+    store.prefs.minimize_to_tray = minimize_to_tray;
+    store.save()?;
+    Ok(store.prefs.clone())
+}
+
+#[tauri::command]
+async fn desktop_get_port_diagnostics(
+    state: tauri::State<'_, Arc<Mutex<SupervisorState>>>,
+) -> Result<Vec<port_diag::PortStatus>, String> {
+    let sup = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || collect_port_diagnostics(&sup))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn desktop_kill_port_owner(
+    state: tauri::State<'_, Arc<Mutex<SupervisorState>>>,
+    port: u16,
+    pid: u32,
+) -> Result<String, String> {
+    if port != 8787 && port != 18080 {
+        return Err(format!("Port {port} is not a Nexus service port"));
+    }
+    let sup = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let owned = sup
+            .lock()
+            .map(|s| owned_service_pids(&s))
+            .unwrap_or_default();
+        port_diag::kill_port_owner(port, pid, &owned)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Restart core + runner + bridge in place (tray menu and settings panel).
+/// The tunnel supervisor is left running; it reconnects to the bridge.
+fn restart_services(app: &tauri::AppHandle, supervisor: Arc<Mutex<SupervisorState>>) {
+    {
+        let Ok(mut s) = supervisor.lock() else { return };
+        if s.restarting_services {
+            eprintln!("[LocalBridge Supervisor] Restart already in progress, ignoring");
+            return;
+        }
+        s.restarting_services = true;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        eprintln!("[LocalBridge Supervisor] Restarting services (core, runner, bridge)...");
+        {
+            if let Ok(mut s) = supervisor.lock() {
+                s.bridge_supervisor.stop();
+                if let Some(mut runner) = s.runner_process.take() {
+                    terminate_owned_process_tree(&mut runner);
+                }
+                if let Some(mut server) = s.server_process.take() {
+                    terminate_owned_process_tree(&mut server);
+                }
+                s.startup_error = None;
+                s.server_exit_code = None;
+            }
+        }
+        // Give the OS a moment to release 18080/8787 before rebinding.
+        for _ in 0..25 {
+            if !is_port_open(18080) && !is_port_open(8787) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        start_supervisor(&app, supervisor.clone());
+        if let Ok(mut s) = supervisor.lock() {
+            s.restarting_services = false;
+        }
+        let _ = app.emit("nexus-services-restarted", ());
+    });
+}
+
+#[tauri::command]
+fn desktop_restart_services(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<Mutex<SupervisorState>>>,
+) -> Result<(), String> {
+    restart_services(&app, state.inner().clone());
+    Ok(())
+}
+
+/// Human-readable service/port status for the tray "状态" item.
+fn service_status_text(supervisor: &Arc<Mutex<SupervisorState>>) -> String {
+    let (server, runner, bridge_mode, startup_error) = supervisor
+        .lock()
+        .map(|mut s| {
+            let server = s
+                .server_process
+                .as_mut()
+                .is_some_and(|p| p.try_wait().ok().flatten().is_none());
+            let runner = s
+                .runner_process
+                .as_mut()
+                .is_some_and(|p| p.try_wait().ok().flatten().is_none());
+            (server, runner, s.bridge_supervisor.mode.clone(), s.startup_error.clone())
+        })
+        .unwrap_or((false, false, "unknown".to_string(), None));
+    let mut lines = vec![
+        format!("Nexus v{}", env!("CARGO_PKG_VERSION")),
+        format!("核心服务 Core (18080): {}", if server { "运行中" } else { "未运行" }),
+        format!("Runner: {}", if runner { "运行中" } else { "未运行" }),
+        format!("MCP Bridge (8787): {bridge_mode}"),
+    ];
+    for port in collect_port_diagnostics(supervisor) {
+        lines.push(port.detail);
+    }
+    if let Some(err) = startup_error {
+        lines.push(format!("启动错误: {err}"));
+    }
+    lines.join("\n")
+}
+
+fn show_status_dialog(app: &tauri::AppHandle, supervisor: Arc<Mutex<SupervisorState>>) {
+    use tauri_plugin_dialog::DialogExt;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let text = service_status_text(&supervisor);
+        app.dialog()
+            .message(text)
+            .title("Nexus 状态")
+            .blocking_show();
+    });
+}
+
+/// One-time notice the first time the window hides to the tray. There is no
+/// notification plugin in this build, so this uses a dialog (persisted so
+/// it shows only once) and the caller also sets the tray tooltip.
+fn notify_first_hide(app: &tauri::AppHandle, prefs: &SharedPrefs) {
+    use tauri_plugin_dialog::DialogExt;
+    let should_notify = prefs
+        .lock()
+        .map(|mut store| {
+            if store.prefs.first_hide_notified {
+                false
+            } else {
+                store.prefs.first_hide_notified = true;
+                let _ = store.save();
+                true
+            }
+        })
+        .unwrap_or(false);
+    if !should_notify {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        app.dialog()
+            .message("Nexus 已隐藏到系统托盘，桥接与本地服务继续在后台运行。\n点击托盘图标可重新打开窗口；从托盘菜单选择 Quit Nexus 才会真正退出。\n可在 设置 → 高级选项 中关闭“关闭到托盘”。")
+            .title("Nexus 仍在后台运行")
+            .blocking_show();
+    });
+}
+
+fn hide_to_tray(app: &tauri::AppHandle, window: &tauri::WebviewWindow, prefs: &SharedPrefs) {
+    let _ = window.hide();
+    notify_first_hide(app, prefs);
+}
+
 fn start_supervisor(app: &tauri::AppHandle, supervisor: Arc<Mutex<SupervisorState>>) {
     // Reset any previous startup error and clean up leftover processes before starting
     if let Ok(mut state) = supervisor.lock() {
@@ -2923,8 +3135,13 @@ fn start_supervisor(app: &tauri::AppHandle, supervisor: Arc<Mutex<SupervisorStat
     }
 
     if is_port_open(18080) {
-        let message = "LocalBridge cannot start safely because 127.0.0.1:18080 is already in use by another process. Close conflicting processes and restart LocalBridge.".to_string();
+        let diagnosis = port_diag::check_port(18080, "Core Server", &[]);
+        let message = format!(
+            "LocalBridge cannot start safely because {}. Close the conflicting process (Settings \u{2192} Advanced \u{2192} Port Diagnostics) or restart Nexus.",
+            diagnosis.detail
+        );
         eprintln!("[LocalBridge Supervisor] {}", message);
+        let _ = app.emit("nexus-port-diagnosis", &diagnosis);
         if let Ok(mut state) = supervisor.lock() {
             state.resource_diagnostics = Some(diag);
             state.data_dir = Some(data_dir);
@@ -3699,16 +3916,32 @@ fn main() {
             desktop_mcp_bridge_detect_cloudflared_agent,
             desktop_mcp_bridge_check_dns_os,
             prepare_for_update,
+            desktop_get_prefs,
+            desktop_set_prefs,
+            desktop_get_port_diagnostics,
+            desktop_kill_port_owner,
+            desktop_restart_services,
             quit_nexus
         ])
         .setup(move |app| {
+            // Persisted tray preferences (close/minimize to tray, default on).
+            let prefs_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("nexus-desktop"));
+            let prefs: SharedPrefs = Arc::new(Mutex::new(desktop_prefs::PrefsStore::load(prefs_dir)));
+            app.manage(prefs.clone());
+
             let open_i = MenuItem::with_id(app, "open", "Open Nexus", true, None::<&str>)?;
+            let status_i = MenuItem::with_id(app, "status", "状态", true, None::<&str>)?;
+            let restart_i = MenuItem::with_id(app, "restart_services", "重启服务", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit Nexus", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_i, &quit_i])?;
+            let menu = Menu::with_items(app, &[&open_i, &status_i, &restart_i, &quit_i])?;
 
             let sup_tray = supervisor_tray.clone();
-            let _tray = TrayIconBuilder::new()
+            let tray = TrayIconBuilder::new()
                 .icon(Image::from_bytes(include_bytes!("../icons/32x32.png"))?)
+                .tooltip("Nexus — 点击打开窗口，右键查看状态 / 重启服务 / 退出")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| {
@@ -3719,6 +3952,12 @@ fn main() {
                                 let _ = w.unminimize();
                                 let _ = w.set_focus();
                             }
+                        }
+                        "status" => {
+                            show_status_dialog(app, sup_tray.clone());
+                        }
+                        "restart_services" => {
+                            restart_services(app, sup_tray.clone());
                         }
                         "quit" => {
                             let (port, token, runner_proc, server_proc, bridge_proc) = {
@@ -3762,15 +4001,42 @@ fn main() {
                     }
                 })
                 .build(app)?;
+            // Keep the tray icon handle for the lifetime of the app.
+            app.manage(tray);
 
             if let Some(window) = app.get_webview_window("main") {
                 let win_clone = window.clone();
                 let sup_win = supervisor_tray.clone();
+                let prefs_win = prefs.clone();
                 let app_handle_clone = app.handle().clone();
                 window.on_window_event(move |event| {
                     match event {
+                        tauri::WindowEvent::Resized(_) => {
+                            // Tauri has no dedicated minimize event; a resize
+                            // that leaves the window minimized is the signal.
+                            let minimize_to_tray = prefs_win
+                                .lock()
+                                .map(|store| store.prefs.minimize_to_tray)
+                                .unwrap_or(true);
+                            if minimize_to_tray
+                                && win_clone.is_minimized().unwrap_or(false)
+                                && win_clone.is_visible().unwrap_or(false)
+                            {
+                                hide_to_tray(&app_handle_clone, &win_clone, &prefs_win);
+                            }
+                        }
                         tauri::WindowEvent::CloseRequested { api, .. } => {
                             api.prevent_close();
+                            let close_to_tray = prefs_win
+                                .lock()
+                                .map(|store| store.prefs.close_to_tray)
+                                .unwrap_or(true);
+                            if close_to_tray {
+                                // Background tray mode: bridge/runner/core
+                                // keep running; Quit Nexus exits for real.
+                                hide_to_tray(&app_handle_clone, &win_clone, &prefs_win);
+                                return;
+                            }
                             let _ = win_clone.hide();
                             
                             // Trigger full shutdown when the main window is closed

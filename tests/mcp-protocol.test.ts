@@ -79,7 +79,7 @@ describe("Phase 10 - MCP Protocol Compliance & Transport Hardening", () => {
     expect(data).toEqual({
       mcpActive: true,
       paused: false,
-      version: "1.5.2",
+      version: "1.6.0",
       protocolVersion: "2026-07-28",
       toolsCount: EXPECTED_SERVER_TOOL_COUNT,
     });

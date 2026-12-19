@@ -66,6 +66,7 @@ import { McpToolsPage } from "./mcp/McpToolsPage.js";
 import { ToolRegistryPage } from "./mcp/ToolRegistryPage.js";
 import { ManagedMcpPage } from "./mcp/ManagedMcpPage.js";
 import { McpSetupGuide } from "../components/mcp/McpSetupGuide.js";
+import { TrayPortPanel } from "../components/settings/TrayPortPanel.js";
 import { managedMcpApi, type ManagedMcpStateDto } from "../api/managed-mcp-api.js";
 import {
   Monitor,
@@ -2861,6 +2862,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </button>
             </div>
           </form>
+
+          {/* Tray behaviour + port occupancy diagnostics */}
+          <TrayPortPanel isZh={isZh} />
 
           {/* Local Operator Settings */}
           <form
